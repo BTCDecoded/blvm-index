@@ -28,14 +28,14 @@ sha2 = "=0.10.9"
 toml = "=0.8.2"
 tokio = { version = "1.48", features = ["rt-multi-thread", "macros", "sync", "net", "io-util", "time"] }
 tracing = "0.1"
-blvm-node = { version = ">=0.1, <1", features = ["sled"] }
-blvm-protocol = { version = ">=0.1, <1" }
-blvm-sdk = { version = ">=0.1, <1", default-features = false, features = ["node"] }
-blvm-sdk-macros = { version = ">=0.1, <1" }
+blvm-node = { version = "0.1", features = ["sled"] }
+blvm-protocol = { version = "0.1" }
+blvm-sdk = { version = "0.1", default-features = false, features = ["node"] }
+blvm-sdk-macros = { version = "0.1" }
 
 [dev-dependencies]
 async-trait = "0.1"
-blvm-consensus = { version = ">=0.1, <1" }
+blvm-consensus = { version = "0.1" }
 tempfile = "=3.8.1"
 tokio = { version = "1.48", features = ["rt-multi-thread", "macros", "net", "io-util", "time"] }
 
