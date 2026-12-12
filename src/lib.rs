@@ -169,7 +169,11 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let old = root.path().join("blvm-index");
         std::fs::create_dir_all(&old).unwrap();
-        let script = blvm_node::rpc::rawtx::address_string_to_script_pubkey(ADDRESS).unwrap();
+        let script = blvm_node::rpc::rawtx::address_string_to_script_pubkey(
+            ADDRESS,
+            blvm_protocol::types::Network::Mainnet,
+        )
+        .unwrap();
         let tx = coinbase(&script);
         let txid = calculate_tx_id(&tx);
         {
@@ -199,7 +203,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = ModuleDb::open(dir.path()).unwrap();
         let tree = db.tree(TREE_NAME).unwrap();
-        let script = blvm_node::rpc::rawtx::address_string_to_script_pubkey(ADDRESS).unwrap();
+        let script = blvm_node::rpc::rawtx::address_string_to_script_pubkey(
+            ADDRESS,
+            blvm_protocol::types::Network::Mainnet,
+        )
+        .unwrap();
         index_block(tree.as_ref(), &block_at(coinbase(&script), 7), 7).unwrap();
         let host = ServiceHost::new();
         let front = Arc::new(Front {
