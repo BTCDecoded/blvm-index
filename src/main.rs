@@ -2,11 +2,11 @@
 
 use anyhow::Result;
 use blvm_index::{
-    FEE_ESTIMATE_TARGETS, HeaderHub, StatusHub, TREE_NAME, WalletIndexModule, electrum_reply,
-    esplora_response, reject_retired_binds,
+    FEE_ESTIMATE_TARGETS, HeaderHub, HostedElectrum, StatusHub, TREE_NAME, WalletIndexModule,
+    esplora_response_method, reject_retired_binds,
 };
 use blvm_node::module::ipc::protocol::{
-    CliSpec, InvocationResultMessage, InvocationResultPayload, InvocationType,
+    InvocationResultMessage, InvocationResultPayload, InvocationType,
 };
 use blvm_node::module::traits::{EventType, ModuleError, NodeAPI};
 use blvm_sdk::module::runner::run_module_with_setup;
@@ -37,15 +37,22 @@ async fn main() -> Result<()> {
     let fees = Arc::new(RwLock::new(Vec::new()));
     let tree = Arc::clone(&outputs);
     let fees_dispatch = Arc::clone(&fees);
+    let hub = StatusHub::default();
+    let headers = HeaderHub::default();
+    let hosted = HostedElectrum::new(Arc::clone(&tree), hub.clone(), headers.clone());
     let data_dir = bootstrap.data_dir.clone();
     let setup = {
         let outputs = Arc::clone(&outputs);
         let fees = Arc::clone(&fees);
+        let hub = hub.clone();
+        let headers = headers.clone();
         move |node_api: Arc<dyn NodeAPI>,
               _db: Arc<dyn blvm_node::storage::database::Database>,
               dir: &std::path::Path| {
             let outputs = Arc::clone(&outputs);
             let fees = Arc::clone(&fees);
+            let hub = hub.clone();
+            let headers = headers.clone();
             let dir = dir.to_path_buf();
             async move {
                 reject_retired_binds(&dir.join("config.toml"))
@@ -55,11 +62,7 @@ async fn main() -> Result<()> {
                 tokio::spawn(async move {
                     refresh(node.as_ref(), &cached).await;
                 });
-                let module = WalletIndexModule::with_hubs(
-                    outputs,
-                    StatusHub::default(),
-                    HeaderHub::default(),
-                );
+                let module = WalletIndexModule::with_hubs(outputs, hub, headers);
                 Ok((module.clone(), module))
             }
         }
@@ -71,24 +74,23 @@ async fn main() -> Result<()> {
         &bootstrap.module_id,
         MODULE_NAME,
         env!("CARGO_PKG_VERSION"),
-        CliSpec {
-            version: 1,
-            name: MODULE_NAME.to_string(),
-            about: Some("Script history, Electrum, and Esplora".to_string()),
-            subcommands: Vec::new(),
-        },
+        WalletIndexModule::cli_spec(),
         &[],
         events,
         move |invocation, ctx, module, cli| {
             let correlation_id = invocation.correlation_id;
             let (success, payload, error) = match invocation.invocation_type {
-                InvocationType::ServiceHttp { path_and_query, .. } => {
+                InvocationType::ServiceHttp {
+                    method,
+                    path_and_query,
+                    ..
+                } => {
                     let quotes = fees_dispatch
                         .read()
                         .unwrap_or_else(|err| err.into_inner())
                         .clone();
                     let (status, content_type, body) =
-                        esplora_response(tree.as_ref(), &path_and_query, &quotes);
+                        esplora_response_method(tree.as_ref(), &method, &path_and_query, &quotes);
                     (
                         true,
                         Some(InvocationResultPayload::ServiceHttp {
@@ -99,15 +101,21 @@ async fn main() -> Result<()> {
                         None,
                     )
                 }
-                InvocationType::StreamData { bytes, .. } => (
+                InvocationType::StreamOpen { conn_id, .. } => {
+                    hosted.open(conn_id, ctx.node_api());
+                    (true, None, None)
+                }
+                InvocationType::StreamData { conn_id, bytes, .. } => (
                     true,
-                    Some(InvocationResultPayload::Stream(electrum_reply(
-                        tree.as_ref(),
+                    Some(InvocationResultPayload::Stream(hosted.data(
+                        conn_id,
                         &bytes,
+                        ctx.node_api(),
                     ))),
                     None,
                 ),
-                InvocationType::StreamOpen { .. } | InvocationType::StreamClose { .. } => {
+                InvocationType::StreamClose { conn_id } => {
+                    hosted.close(conn_id);
                     (true, None, None)
                 }
                 InvocationType::Cli { subcommand, args } => {

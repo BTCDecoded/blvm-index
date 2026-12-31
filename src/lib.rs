@@ -14,7 +14,9 @@ use blvm_node::storage::hashing::{double_sha256, hash_to_rpc_hex};
 use serde_json::{Map, Value};
 
 pub use config::{WalletIndexConfig, reject_retired_binds};
-pub use electrum::{HeaderHub, StatusHub, reply_line, serve as serve_electrum, serve_listener};
+pub use electrum::{
+    HeaderHub, HostedElectrum, StatusHub, reply_line, serve as serve_electrum, serve_listener,
+};
 pub use esplora::serve as serve_esplora;
 pub use index::{TREE_NAME, header_tip, history, index_block};
 pub use module::WalletIndexModule;
@@ -42,6 +44,19 @@ pub fn esplora_response(
     path_and_query: &str,
     quotes: &[(u32, u64)],
 ) -> (u16, &'static str, Vec<u8>) {
+    esplora_response_method(tree, "GET", path_and_query, quotes)
+}
+
+/// Status, content type, and body for one hosted HTTP request.
+pub fn esplora_response_method(
+    tree: &dyn Tree,
+    method: &str,
+    path_and_query: &str,
+    quotes: &[(u32, u64)],
+) -> (u16, &'static str, Vec<u8>) {
+    if method != "GET" {
+        return (405, "text/plain", b"method not allowed".to_vec());
+    }
     let path = path_and_query.split('?').next().unwrap_or(path_and_query);
     let path = path
         .strip_prefix("/api")
@@ -142,13 +157,32 @@ mod tests {
     struct Front {
         tree: Arc<dyn Tree>,
         quotes: Vec<(u32, u64)>,
+        hosted: HostedElectrum,
+    }
+
+    impl Front {
+        fn new(tree: Arc<dyn Tree>, quotes: Vec<(u32, u64)>) -> Self {
+            Self {
+                hosted: HostedElectrum::new(
+                    Arc::clone(&tree),
+                    StatusHub::default(),
+                    HeaderHub::default(),
+                ),
+                tree,
+                quotes,
+            }
+        }
     }
 
     #[async_trait]
     impl HostedModule for Front {
         async fn http(&self, req: ServiceHttpRequest) -> Result<ServiceHttpResponse, String> {
-            let (status, content_type, body) =
-                esplora_response(self.tree.as_ref(), &req.path_and_query, &self.quotes);
+            let (status, content_type, body) = esplora_response_method(
+                self.tree.as_ref(),
+                &req.method,
+                &req.path_and_query,
+                &self.quotes,
+            );
             Ok(ServiceHttpResponse {
                 status,
                 headers: vec![("content-type".to_string(), content_type.to_string())],
@@ -158,8 +192,17 @@ mod tests {
 
         async fn stream(&self, event: StreamEvent) -> Result<Vec<u8>, String> {
             match event {
-                StreamEvent::Data { bytes, .. } => Ok(electrum_reply(self.tree.as_ref(), &bytes)),
-                StreamEvent::Open { .. } | StreamEvent::Close { .. } => Ok(Vec::new()),
+                StreamEvent::Open { conn_id, .. } => {
+                    self.hosted.open(conn_id, None);
+                    Ok(Vec::new())
+                }
+                StreamEvent::Data { conn_id, bytes, .. } => {
+                    Ok(self.hosted.data(conn_id, &bytes, None))
+                }
+                StreamEvent::Close { conn_id } => {
+                    self.hosted.close(conn_id);
+                    Ok(Vec::new())
+                }
             }
         }
     }
@@ -169,7 +212,8 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let old = root.path().join("blvm-index");
         std::fs::create_dir_all(&old).unwrap();
-        let script = blvm_node::rpc::rawtx::address_string_to_script_pubkey(ADDRESS).unwrap();
+        let script =
+            esplora::script_for_address(ADDRESS, blvm_protocol::address::Network::Mainnet).unwrap();
         let tx = coinbase(&script);
         let txid = calculate_tx_id(&tx);
         {
@@ -199,13 +243,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = ModuleDb::open(dir.path()).unwrap();
         let tree = db.tree(TREE_NAME).unwrap();
-        let script = blvm_node::rpc::rawtx::address_string_to_script_pubkey(ADDRESS).unwrap();
+        let script =
+            esplora::script_for_address(ADDRESS, blvm_protocol::address::Network::Mainnet).unwrap();
         index_block(tree.as_ref(), &block_at(coinbase(&script), 7), 7).unwrap();
         let host = ServiceHost::new();
-        let front = Arc::new(Front {
-            tree: Arc::clone(&tree),
-            quotes: vec![(1, 2_500), (144, 1_000)],
-        });
+        let front = Arc::new(Front::new(
+            Arc::clone(&tree),
+            vec![(1, 2_500), (144, 1_000)],
+        ));
         let addrs = host
             .bind(
                 "blvm-index",
@@ -270,10 +315,7 @@ mod tests {
         let db = ModuleDb::open(dir.path()).unwrap();
         let tree = db.tree(TREE_NAME).unwrap();
         let host = ServiceHost::new();
-        let front = Arc::new(Front {
-            tree,
-            quotes: Vec::new(),
-        });
+        let front = Arc::new(Front::new(tree, Vec::new()));
         let addrs = host
             .bind(
                 "blvm-index",

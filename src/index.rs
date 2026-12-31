@@ -129,7 +129,7 @@ pub fn remove_mempool(tree: &dyn Tree, txid: &Hash) -> Result<Vec<Hash>> {
     let mut prefix = [0u8; 33];
     prefix[0] = b't';
     prefix[1..].copy_from_slice(txid);
-    let rows: Vec<(Vec<u8>, Vec<u8>)> = tree.iter().collect::<Result<Vec<_>, _>>()?;
+    let rows = prefix_rows(tree, &prefix)?;
     let mut scripts = Vec::new();
     for (key, _) in rows {
         if key.len() != MEMPOOL_KEY_LEN || !key.starts_with(&prefix) {
@@ -146,18 +146,16 @@ pub fn remove_mempool(tree: &dyn Tree, txid: &Hash) -> Result<Vec<Hash>> {
 
 /// Drop every unconfirmed row.
 pub fn clear_mempool(tree: &dyn Tree) -> Result<Vec<Hash>> {
-    let rows: Vec<(Vec<u8>, Vec<u8>)> = tree.iter().collect::<Result<Vec<_>, _>>()?;
     let mut scripts = Vec::new();
-    for (key, _) in rows {
-        if key.first() != Some(&b'u') && key.first() != Some(&b't') {
-            continue;
+    for prefix in [b"t".as_slice(), b"u".as_slice()] {
+        for (key, _) in prefix_rows(tree, prefix)? {
+            if key.first() == Some(&b'u') && key.len() == MEMPOOL_KEY_LEN {
+                let mut script_hash = [0u8; 32];
+                script_hash.copy_from_slice(&key[1..33]);
+                scripts.push(script_hash);
+            }
+            tree.remove(&key)?;
         }
-        if key.first() == Some(&b'u') && key.len() == MEMPOOL_KEY_LEN {
-            let mut script_hash = [0u8; 32];
-            script_hash.copy_from_slice(&key[1..33]);
-            scripts.push(script_hash);
-        }
-        tree.remove(&key)?;
     }
     Ok(dedup_hashes(scripts))
 }
@@ -168,7 +166,7 @@ pub fn mempool_for(tree: &dyn Tree, script_hash: &Hash) -> Result<Vec<MempoolTx>
     prefix[0] = b'u';
     prefix[1..].copy_from_slice(script_hash);
     let mut rows = Vec::new();
-    for item in tree.iter() {
+    for item in tree.range(&prefix, &prefix_end(&prefix)) {
         let (key, value) = item?;
         if key.len() != MEMPOOL_KEY_LEN || !key.starts_with(&prefix) || value.len() != 8 {
             continue;
@@ -180,22 +178,29 @@ pub fn mempool_for(tree: &dyn Tree, script_hash: &Hash) -> Result<Vec<MempoolTx>
             fee_sats: u64::from_be_bytes(value.try_into().expect("8 fee bytes")),
         });
     }
-    rows.sort_by(|a, b| a.txid.cmp(&b.txid));
+    rows.sort_by_key(|a| a.txid);
     Ok(rows)
+}
+
+/// 80-byte header stored at `height`, if that height is indexed.
+pub fn header_at(tree: &dyn Tree, height: u64) -> Result<Option<Vec<u8>>> {
+    match tree.get(&header_key(height))? {
+        Some(value) if value.len() == 80 => Ok(Some(value)),
+        Some(_) => Ok(None),
+        None => Ok(None),
+    }
 }
 
 /// Highest stored header, as Electrum `hex` (80-byte header) and height.
 pub fn header_tip(tree: &dyn Tree) -> Result<Option<(u64, Vec<u8>)>> {
     let mut best: Option<(u64, Vec<u8>)> = None;
-    for item in tree.iter() {
+    for item in tree.range(b"h", &prefix_end(b"h")) {
         let (key, value) = item?;
-        if key.first() != Some(&b'h') || key.len() != HEADER_KEY_LEN || value.len() != 80 {
+        if key.len() != HEADER_KEY_LEN || value.len() != 80 {
             continue;
         }
         let row_height = u64::from_be_bytes(key[1..9].try_into().expect("8 height bytes"));
-        if best.as_ref().is_none_or(|(height, _)| row_height > *height) {
-            best = Some((row_height, value));
-        }
+        best = Some((row_height, value));
     }
     Ok(best)
 }
@@ -214,36 +219,40 @@ pub fn header_wire(header: &BlockHeader) -> [u8; 80] {
 
 /// Delete output rows whose height is `height` or greater.
 pub fn rollback_from(tree: &dyn Tree, height: u64) -> Result<(usize, Vec<Hash>)> {
-    let rows: Vec<(Vec<u8>, Vec<u8>)> = tree.iter().collect::<Result<Vec<_>, _>>()?;
+    let mut start_out = [0u8; OUT_KEY_LEN];
+    start_out[0] = b'o';
+    start_out[1..9].copy_from_slice(&height.to_be_bytes());
+    let mut start_header = [0u8; HEADER_KEY_LEN];
+    start_header[0] = b'h';
+    start_header[1..9].copy_from_slice(&height.to_be_bytes());
+
     let mut removed = 0;
     let mut scripts = Vec::new();
-    for (key, value) in &rows {
-        if key.first() != Some(&b'o') || key.len() != OUT_KEY_LEN || value.len() < 8 {
+    for item in tree.range(&start_out, &prefix_end(b"o")) {
+        let (key, value) = item?;
+        if key.len() != OUT_KEY_LEN || value.len() < 8 {
             continue;
         }
         let row_height = u64::from_be_bytes(key[1..9].try_into().expect("8 height bytes"));
-        if row_height < height {
-            continue;
-        }
         let mut txid = [0u8; 32];
         txid.copy_from_slice(&key[9..41]);
         let vout = u32::from_be_bytes(key[41..45].try_into().expect("4 vout bytes"));
         let script_hash = script_hash(&value[8..]);
         tree.remove(&script_key(&script_hash, row_height, &txid, vout))?;
         tree.remove(&prevout_key(&txid, vout))?;
-        tree.remove(key)?;
+        tree.remove(&key)?;
         scripts.push(script_hash);
         removed += 1;
     }
-    for (key, _) in rows {
-        if key.first() == Some(&b'h') && key.len() == HEADER_KEY_LEN {
-            let row_height = u64::from_be_bytes(key[1..9].try_into().expect("8 height bytes"));
-            if row_height >= height {
-                tree.remove(&key)?;
-            }
+    for item in tree.range(&start_header, &prefix_end(b"h")) {
+        let (key, _) = item?;
+        if key.len() != HEADER_KEY_LEN {
             continue;
         }
-        if key.first() != Some(&b'd') || key.len() != SPEND_KEY_LEN {
+        tree.remove(&key)?;
+    }
+    for (key, _) in prefix_rows(tree, b"d")? {
+        if key.len() != SPEND_KEY_LEN {
             continue;
         }
         let row_height = u64::from_be_bytes(key[33..41].try_into().expect("8 height bytes"));
@@ -266,7 +275,7 @@ pub fn history(tree: &dyn Tree, script_pubkey: &[u8]) -> Result<Vec<IndexedOutpu
     prefix[0] = b's';
     prefix[1..].copy_from_slice(&script_hash);
     let mut rows = Vec::new();
-    for item in tree.iter() {
+    for item in tree.range(&prefix, &prefix_end(&prefix)) {
         let (key, _) = item?;
         if key.len() != SCRIPT_KEY_LEN || !key.starts_with(&prefix) {
             continue;
@@ -309,15 +318,17 @@ pub fn script_hash_history(tree: &dyn Tree, script_hash: &Hash) -> Result<Vec<Hi
     let mut spent = created;
     spent[0] = b'd';
     let mut rows = Vec::new();
-    for item in tree.iter() {
-        let (key, _) = item?;
-        if key.len() != SCRIPT_KEY_LEN || !(key.starts_with(&created) || key.starts_with(&spent)) {
-            continue;
+    for prefix in [&created, &spent] {
+        for item in tree.range(prefix, &prefix_end(prefix)) {
+            let (key, _) = item?;
+            if key.len() != SCRIPT_KEY_LEN || !key.starts_with(prefix) {
+                continue;
+            }
+            let height = u64::from_be_bytes(key[33..41].try_into().expect("8 height bytes"));
+            let mut txid = [0u8; 32];
+            txid.copy_from_slice(&key[41..73]);
+            rows.push(HistoryTx { txid, height });
         }
-        let height = u64::from_be_bytes(key[33..41].try_into().expect("8 height bytes"));
-        let mut txid = [0u8; 32];
-        txid.copy_from_slice(&key[41..73]);
-        rows.push(HistoryTx { txid, height });
     }
     rows.sort_by(|a, b| a.height.cmp(&b.height).then(a.txid.cmp(&b.txid)));
     rows.dedup_by(|a, b| a.height == b.height && a.txid == b.txid);
@@ -340,13 +351,18 @@ pub struct ScriptActivity {
 
 pub fn script_activity(tree: &dyn Tree, script_pubkey: &[u8]) -> Result<ScriptActivity> {
     let outputs = history(tree, script_pubkey)?;
-    let funded_txo_sum = outputs.iter().map(|row| row.value).sum();
+    let mut funded_txo_sum = 0i64;
+    for row in &outputs {
+        funded_txo_sum = funded_txo_sum
+            .checked_add(row.value)
+            .ok_or_else(|| anyhow::anyhow!("funded output sum overflow"))?;
+    }
     let script_hash = script_hash(script_pubkey);
     let mut spent_prefix = [0u8; 33];
     spent_prefix[0] = b'd';
     spent_prefix[1..].copy_from_slice(&script_hash);
     let mut spent_txo_count = 0u64;
-    for item in tree.iter() {
+    for item in tree.range(&spent_prefix, &prefix_end(&spent_prefix)) {
         let (key, _) = item?;
         if key.len() == SPEND_KEY_LEN && key.starts_with(&spent_prefix) {
             spent_txo_count += 1;
@@ -405,6 +421,18 @@ fn dedup_hashes(mut hashes: Vec<Hash>) -> Vec<Hash> {
     hashes.sort_unstable();
     hashes.dedup();
     hashes
+}
+
+/// Inclusive end key for every row that starts with `prefix`.
+fn prefix_end(prefix: &[u8]) -> Vec<u8> {
+    let mut end = prefix.to_vec();
+    end.resize(prefix.len().saturating_add(80), 0xff);
+    end
+}
+
+fn prefix_rows(tree: &dyn Tree, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    tree.range(prefix, &prefix_end(prefix))
+        .collect::<Result<Vec<_>, _>>()
 }
 
 const HEADER_KEY_LEN: usize = 9;

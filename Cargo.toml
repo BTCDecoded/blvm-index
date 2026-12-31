@@ -28,7 +28,7 @@ sha2 = "=0.10.9"
 toml = "=0.8.2"
 tokio = { version = "1.48", features = ["rt-multi-thread", "macros", "sync", "net", "io-util", "time"] }
 tracing = "0.1"
-blvm-node = { version = "0.1", features = ["sled"] }
+blvm-node = { version = "0.4", features = ["heed3"] }
 blvm-protocol = { version = "0.1" }
 blvm-sdk = { version = "0.1", default-features = false, features = ["node"] }
 blvm-sdk-macros = { version = "0.1" }
@@ -42,7 +42,6 @@ tokio = { version = "1.48", features = ["rt-multi-thread", "macros", "net", "io-
 # Local monorepo: sibling paths override the version pins above.
 # Strip this section (BTCDecoded/rust-ci/strip-patch-crates-io@main) before publishing.
 [patch.crates-io]
-quinn-proto = { git = "https://github.com/quinn-rs/quinn", tag = "quinn-proto-0.11.15" }
 blvm-node = { path = "../blvm-node" }
 blvm-sdk = { path = "../blvm-sdk" }
 blvm-sdk-macros = { path = "../blvm-sdk/crates/blvm-sdk-macros" }
