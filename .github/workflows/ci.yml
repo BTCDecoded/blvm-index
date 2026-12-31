@@ -189,14 +189,16 @@ jobs:
 
       - name: Install cross (aarch64 Linux)
         if: matrix.use_cross
-        run: cargo install cross --locked
+        run: |
+          cargo install cross --locked
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
       - name: Build (Linux)
         if: runner.os == 'Linux'
         shell: bash
         run: |
           if [ "${{ matrix.use_cross }}" = "true" ]; then
-            cross build --release --target ${{ matrix.target }}
+            "$HOME/.cargo/bin/cross" build --release --target ${{ matrix.target }}
           else
             cargo build --release --target ${{ matrix.target }}
           fi
