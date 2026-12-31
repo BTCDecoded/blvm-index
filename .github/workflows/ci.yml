@@ -198,6 +198,10 @@ jobs:
         shell: bash
         run: |
           if [ "${{ matrix.use_cross }}" = "true" ]; then
+            # Host runners may export -fuse-ld=mold. The cross image has no mold,
+            # and gcc then fails with "cannot find 'ld'".
+            unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_RUSTFLAGS \
+              CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS || true
             "$HOME/.cargo/bin/cross" build --release --target ${{ matrix.target }}
           else
             cargo build --release --target ${{ matrix.target }}
