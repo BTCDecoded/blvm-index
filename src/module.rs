@@ -53,14 +53,23 @@ async fn mempool_fee(
             continue;
         }
         match api.get_utxo(&input.prevout).await? {
-            Some(utxo) => inputs += utxo.value,
+            Some(utxo) => {
+                inputs = inputs
+                    .checked_add(utxo.value)
+                    .ok_or_else(|| ModuleError::Other("mempool fee input overflow".into()))?;
+            }
             None => known = false,
         }
     }
     if !known {
         return Ok(0);
     }
-    let outputs: i64 = tx.outputs.iter().map(|output| output.value).sum();
+    let mut outputs = 0i64;
+    for output in tx.outputs.iter() {
+        outputs = outputs
+            .checked_add(output.value)
+            .ok_or_else(|| ModuleError::Other("mempool fee output overflow".into()))?;
+    }
     Ok(inputs.saturating_sub(outputs).max(0) as u64)
 }
 

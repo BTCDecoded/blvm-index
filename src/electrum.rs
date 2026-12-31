@@ -5,15 +5,105 @@
 //! `blockchain.headers.subscribe`, and `blockchain.scripthash.get_mempool`.
 //! The scripthash argument is the hex of [`crate::script_hash`] bytes.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::Result;
 use blvm_node::storage::database::Tree;
 use blvm_protocol::Hash;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+/// Same cap the node uses for one hosted stream read.
+pub const MAX_ELECTRUM_LINE: usize = 1_048_576;
+/// JSON-RPC batch length cap.
+pub const MAX_ELECTRUM_BATCH: usize = 100;
+/// Subscriptions one connection may hold.
+pub const MAX_ELECTRUM_SUBSCRIPTIONS: usize = 200;
+/// Bound on queued notifications for one connection.
+pub const ELECTRUM_NOTIFY_QUEUE: usize = 32;
+/// How long one Electrum write may stall.
+const ELECTRUM_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn lock_mutex<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+struct Waiter {
+    id: u64,
+    tx: mpsc::Sender<String>,
+}
+
+fn push_waiter(waiters: &mut Vec<Waiter>, id: u64, tx: mpsc::Sender<String>) {
+    if waiters.iter().any(|waiter| waiter.id == id) {
+        return;
+    }
+    waiters.push(Waiter { id, tx });
+}
+
+fn deliver(waiters: &mut Vec<Waiter>, line: &str) {
+    waiters.retain(|waiter| waiter.tx.try_send(line.to_string()).is_ok());
+}
+
+async fn write_line(write: &mut (impl AsyncWriteExt + Unpin), bytes: &[u8]) -> Result<()> {
+    tokio::time::timeout(ELECTRUM_WRITE_TIMEOUT, write.write_all(bytes))
+        .await
+        .map_err(|_| anyhow::anyhow!("electrum write timed out"))??;
+    Ok(())
+}
+
+struct CappedLines<'a, R> {
+    reader: &'a mut R,
+}
+
+impl<'a, R: AsyncBufRead + Unpin> CappedLines<'a, R> {
+    fn new(reader: &'a mut R) -> Self {
+        Self { reader }
+    }
+
+    async fn next_line(&mut self) -> std::io::Result<Option<String>> {
+        let mut buf = Vec::new();
+        loop {
+            let available = self.reader.fill_buf().await?;
+            if available.is_empty() {
+                return if buf.is_empty() {
+                    Ok(None)
+                } else {
+                    String::from_utf8(buf).map(Some).map_err(|error| {
+                        std::io::Error::new(std::io::ErrorKind::InvalidData, error)
+                    })
+                };
+            }
+            if let Some(pos) = available.iter().position(|byte| *byte == b'\n') {
+                if buf.len() + pos > MAX_ELECTRUM_LINE {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "electrum line exceeds 1 MiB",
+                    ));
+                }
+                buf.extend_from_slice(&available[..pos]);
+                self.reader.consume(pos + 1);
+                if buf.last() == Some(&b'\r') {
+                    buf.pop();
+                }
+                return String::from_utf8(buf)
+                    .map(Some)
+                    .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error));
+            }
+            if buf.len() + available.len() > MAX_ELECTRUM_LINE {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "electrum line exceeds 1 MiB",
+                ));
+            }
+            buf.extend_from_slice(available);
+            let consumed = available.len();
+            self.reader.consume(consumed);
+        }
+    }
+}
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tracing::info;
@@ -23,48 +113,61 @@ use crate::index::{self, txid_rpc_hex};
 /// Listeners for one scripthash. A failed send drops that connection.
 #[derive(Clone, Default)]
 pub struct StatusHub {
-    waiters: Arc<Mutex<HashMap<Hash, Vec<mpsc::UnboundedSender<String>>>>>,
+    waiters: Arc<Mutex<HashMap<Hash, Vec<Waiter>>>>,
 }
 
 impl StatusHub {
-    pub fn watch(&self, script_hash: Hash, sender: mpsc::UnboundedSender<String>) {
-        self.waiters
-            .lock()
-            .expect("status hub")
-            .entry(script_hash)
-            .or_default()
-            .push(sender);
+    pub fn watch(&self, script_hash: Hash, id: u64, sender: mpsc::Sender<String>) {
+        let mut waiters = lock_mutex(&self.waiters);
+        push_waiter(waiters.entry(script_hash).or_default(), id, sender);
     }
 
     /// Push `blockchain.scripthash.subscribe` notifications for scripts whose rows changed.
     pub fn publish(&self, tree: &dyn Tree, script_hashes: &[Hash]) {
-        let mut waiters = self.waiters.lock().expect("status hub");
+        let mut waiters = lock_mutex(&self.waiters);
         for script_hash in script_hashes {
             let Some(senders) = waiters.get_mut(script_hash) else {
                 continue;
             };
             let line = notification_line(tree, script_hash);
-            senders.retain(|sender| sender.send(line.clone()).is_ok());
+            deliver(senders, &line);
+            if senders.is_empty() {
+                waiters.remove(script_hash);
+            }
         }
+    }
+
+    /// Drop every waiter for connections that have gone away.
+    pub fn drop_closed(&self) {
+        let mut waiters = lock_mutex(&self.waiters);
+        waiters.retain(|_, senders| {
+            senders.retain(|waiter| !waiter.tx.is_closed());
+            !senders.is_empty()
+        });
     }
 }
 
 /// Listeners for `blockchain.headers.subscribe`. A failed send drops that connection.
 #[derive(Clone, Default)]
 pub struct HeaderHub {
-    waiters: Arc<Mutex<Vec<mpsc::UnboundedSender<String>>>>,
+    waiters: Arc<Mutex<Vec<Waiter>>>,
 }
 
 impl HeaderHub {
-    pub fn watch(&self, sender: mpsc::UnboundedSender<String>) {
-        self.waiters.lock().expect("header hub").push(sender);
+    pub fn watch(&self, id: u64, sender: mpsc::Sender<String>) {
+        push_waiter(&mut lock_mutex(&self.waiters), id, sender);
     }
 
     /// Push the current tip, or JSON null when no header remains.
     pub fn publish(&self, tree: &dyn Tree) {
-        let mut waiters = self.waiters.lock().expect("header hub");
+        let mut waiters = lock_mutex(&self.waiters);
         let line = header_notification(tree);
-        waiters.retain(|sender| sender.send(line.clone()).is_ok());
+        deliver(&mut waiters, &line);
+    }
+
+    /// Drop waiters whose connection has gone away.
+    pub fn drop_closed(&self) {
+        lock_mutex(&self.waiters).retain(|waiter| !waiter.tx.is_closed());
     }
 }
 
@@ -107,21 +210,26 @@ pub async fn handle_connection(
     headers: HeaderHub,
 ) -> Result<()> {
     let (read, mut write) = socket.into_split();
-    let mut lines = BufReader::new(read).lines();
-    let (sender, mut notes) = mpsc::unbounded_channel();
+    let mut reader = BufReader::new(read);
+    let mut lines = CappedLines::new(&mut reader);
+    let (sender, mut notes) = mpsc::channel(ELECTRUM_NOTIFY_QUEUE);
+    let waiter_id = NEXT_WAITER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut session = SessionSubs::default();
     loop {
         tokio::select! {
             incoming = lines.next_line() => {
                 match incoming {
                     Ok(Some(line)) if !line.is_empty() => {
-                        for script_hash in subscribe_hashes(&line) {
-                            hub.watch(script_hash, sender.clone());
-                        }
-                        if subscribes_headers(&line) {
-                            headers.watch(sender.clone());
-                        }
-                        let response = reply_line(tree.as_ref(), &line);
-                        write.write_all(response.as_bytes()).await?;
+                        let response = subscribe_and_reply(
+                            tree.as_ref(),
+                            &line,
+                            waiter_id,
+                            &sender,
+                            &hub,
+                            &headers,
+                            &mut session,
+                        );
+                        write_line(&mut write, response.as_bytes()).await?;
                     }
                     Ok(Some(_)) => {}
                     Ok(None) => break,
@@ -130,11 +238,51 @@ pub async fn handle_connection(
             }
             note = notes.recv() => {
                 let Some(note) = note else { break };
-                write.write_all(note.as_bytes()).await?;
+                write_line(&mut write, note.as_bytes()).await?;
             }
         }
     }
     Ok(())
+}
+
+static NEXT_WAITER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[derive(Default)]
+struct SessionSubs {
+    hashes: HashSet<Hash>,
+    headers: bool,
+}
+
+fn subscribe_and_reply(
+    tree: &dyn Tree,
+    line: &str,
+    waiter_id: u64,
+    sender: &mpsc::Sender<String>,
+    hub: &StatusHub,
+    headers: &HeaderHub,
+    session: &mut SessionSubs,
+) -> String {
+    let hashes = subscribe_hashes(line);
+    let new_hashes = hashes
+        .iter()
+        .filter(|hash| !session.hashes.contains(*hash))
+        .count();
+    if session.hashes.len() + new_hashes > MAX_ELECTRUM_SUBSCRIPTIONS {
+        return format!(
+            "{}\n",
+            error_reply(Value::Null, -32600, "too many subscriptions")
+        );
+    }
+    for script_hash in hashes {
+        if session.hashes.insert(script_hash) {
+            hub.watch(script_hash, waiter_id, sender.clone());
+        }
+    }
+    if subscribes_headers(line) && !session.headers {
+        headers.watch(waiter_id, sender.clone());
+        session.headers = true;
+    }
+    reply_line(tree, line)
 }
 
 fn header_notification(tree: &dyn Tree) -> String {
@@ -166,10 +314,8 @@ fn subscribes_headers(line: &str) -> bool {
 }
 
 fn notification_line(tree: &dyn Tree, script_hash: &Hash) -> String {
-    let status = index::script_hash_history(tree, script_hash)
-        .ok()
-        .as_deref()
-        .and_then(history_status);
+    let params = json!([hex::encode(script_hash)]);
+    let status = status_result(tree, &params).ok().flatten();
     format!(
         "{}\n",
         json!({
@@ -220,12 +366,16 @@ pub fn reply_line(tree: &dyn Tree, line: &str) -> String {
         }
     };
     let reply = if let Value::Array(batch) = parsed {
-        Value::Array(
-            batch
-                .iter()
-                .map(|request| reply_one(tree, request))
-                .collect(),
-        )
+        if batch.len() > MAX_ELECTRUM_BATCH {
+            error_reply(Value::Null, -32600, "batch too large")
+        } else {
+            Value::Array(
+                batch
+                    .iter()
+                    .map(|request| reply_one(tree, request))
+                    .collect(),
+            )
+        }
     } else {
         reply_one(tree, &parsed)
     };
@@ -238,7 +388,10 @@ fn reply_one(tree: &dyn Tree, request: &Value) -> Value {
     let empty = Value::Array(Vec::new());
     let params = request.get("params").unwrap_or(&empty);
     match method {
-        "server.version" => ok_reply(id, json!(["blvm-index 0.1.1", "1.4"])),
+        "server.version" => ok_reply(
+            id,
+            json!([concat!("blvm-index ", env!("CARGO_PKG_VERSION")), "1.4"]),
+        ),
         "server.ping" => ok_reply(id, Value::Null),
         "server.banner" => ok_reply(id, json!("blvm-index")),
         "blockchain.scripthash.get_history" => match history_result(tree, params) {
@@ -345,6 +498,205 @@ fn script_hash_param(params: &Value) -> Result<Hash, String> {
     let mut script_hash = [0u8; 32];
     script_hash.copy_from_slice(&bytes);
     Ok(script_hash)
+}
+
+struct HostedConn {
+    leftover: Vec<u8>,
+    notes: mpsc::Sender<String>,
+    subscriptions: HashSet<Hash>,
+    headers_subscribed: bool,
+}
+
+#[derive(Clone)]
+enum NotifySink {
+    Node(Arc<dyn blvm_node::module::traits::NodeAPI>),
+    #[cfg(test)]
+    Record(Arc<Mutex<Vec<Vec<u8>>>>),
+}
+
+impl NotifySink {
+    async fn send(&self, conn_id: u64, bytes: Vec<u8>) -> Result<(), ()> {
+        match self {
+            Self::Node(api) => api.stream_send(conn_id, bytes).await.map_err(|_| ()),
+            #[cfg(test)]
+            Self::Record(sent) => {
+                sent.lock().expect("hosted record").push(bytes);
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Hosted Electrum sessions. Notifications leave through `NodeAPI::stream_send`.
+#[derive(Clone)]
+pub struct HostedElectrum {
+    tree: Arc<dyn Tree>,
+    hub: StatusHub,
+    headers: HeaderHub,
+    conns: Arc<Mutex<HashMap<u64, HostedConn>>>,
+}
+
+impl HostedElectrum {
+    pub fn new(tree: Arc<dyn Tree>, hub: StatusHub, headers: HeaderHub) -> Self {
+        Self {
+            tree,
+            hub,
+            headers,
+            conns: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn open(
+        &self,
+        conn_id: u64,
+        node_api: Option<Arc<dyn blvm_node::module::traits::NodeAPI>>,
+    ) {
+        self.open_sink(conn_id, node_api.map(NotifySink::Node));
+    }
+
+    fn open_sink(&self, conn_id: u64, sink: Option<NotifySink>) {
+        let (notes, mut rx) = mpsc::channel(ELECTRUM_NOTIFY_QUEUE);
+        lock_mutex(&self.conns).insert(
+            conn_id,
+            HostedConn {
+                leftover: Vec::new(),
+                notes,
+                subscriptions: HashSet::new(),
+                headers_subscribed: false,
+            },
+        );
+        if let Some(sink) = sink {
+            tokio::spawn(async move {
+                while let Some(line) = rx.recv().await {
+                    if sink.send(conn_id, line.into_bytes()).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    }
+
+    /// Keep the notification receiver so a test can fill the bounded queue.
+    #[cfg(test)]
+    fn open_held(&self, conn_id: u64) -> mpsc::Receiver<String> {
+        let (notes, rx) = mpsc::channel(ELECTRUM_NOTIFY_QUEUE);
+        lock_mutex(&self.conns).insert(
+            conn_id,
+            HostedConn {
+                leftover: Vec::new(),
+                notes,
+                subscriptions: HashSet::new(),
+                headers_subscribed: false,
+            },
+        );
+        rx
+    }
+
+    pub fn close(&self, conn_id: u64) {
+        lock_mutex(&self.conns).remove(&conn_id);
+        self.hub.drop_closed();
+        self.headers.drop_closed();
+    }
+
+    pub fn data(
+        &self,
+        conn_id: u64,
+        bytes: &[u8],
+        node_api: Option<Arc<dyn blvm_node::module::traits::NodeAPI>>,
+    ) -> Vec<u8> {
+        self.data_sink(conn_id, bytes, node_api.map(NotifySink::Node))
+    }
+
+    fn data_sink(&self, conn_id: u64, bytes: &[u8], sink: Option<NotifySink>) -> Vec<u8> {
+        if !lock_mutex(&self.conns).contains_key(&conn_id) {
+            self.open_sink(conn_id, sink);
+        }
+        let (lines, notes, too_large) = {
+            let mut conns = lock_mutex(&self.conns);
+            let Some(conn) = conns.get_mut(&conn_id) else {
+                return Vec::new();
+            };
+            conn.leftover.extend_from_slice(bytes);
+            let mut lines = Vec::new();
+            let mut too_large = false;
+            while let Some(pos) = conn.leftover.iter().position(|byte| *byte == b'\n') {
+                if pos > MAX_ELECTRUM_LINE {
+                    conn.leftover.clear();
+                    too_large = true;
+                    break;
+                }
+                let mut line = conn.leftover.drain(..=pos).collect::<Vec<_>>();
+                if line.last() == Some(&b'\n') {
+                    line.pop();
+                }
+                if line.last() == Some(&b'\r') {
+                    line.pop();
+                }
+                if line.is_empty() {
+                    continue;
+                }
+                lines.push(String::from_utf8_lossy(&line).into_owned());
+            }
+            if !too_large && conn.leftover.len() > MAX_ELECTRUM_LINE {
+                conn.leftover.clear();
+                too_large = true;
+            }
+            (lines, conn.notes.clone(), too_large)
+        };
+        if too_large {
+            return format!(
+                "{}\n",
+                error_reply(Value::Null, -32600, "request too large")
+            )
+            .into_bytes();
+        }
+        let mut replies = Vec::new();
+        for text in lines {
+            let hashes = subscribe_hashes(&text);
+            let wants_headers = subscribes_headers(&text);
+            let (over_cap, new_hashes, watch_headers) = {
+                let mut conns = lock_mutex(&self.conns);
+                let Some(conn) = conns.get_mut(&conn_id) else {
+                    return replies;
+                };
+                let pending: Vec<Hash> = hashes
+                    .iter()
+                    .copied()
+                    .filter(|hash| !conn.subscriptions.contains(hash))
+                    .collect();
+                if conn.subscriptions.len() + pending.len() > MAX_ELECTRUM_SUBSCRIPTIONS {
+                    (true, Vec::new(), false)
+                } else {
+                    for script_hash in &pending {
+                        conn.subscriptions.insert(*script_hash);
+                    }
+                    let watch_headers = wants_headers && !conn.headers_subscribed;
+                    if watch_headers {
+                        conn.headers_subscribed = true;
+                    }
+                    (false, pending, watch_headers)
+                }
+            };
+            if !over_cap {
+                for script_hash in new_hashes {
+                    self.hub.watch(script_hash, conn_id, notes.clone());
+                }
+                if watch_headers {
+                    self.headers.watch(conn_id, notes.clone());
+                }
+            }
+            let response = if over_cap {
+                format!(
+                    "{}\n",
+                    error_reply(Value::Null, -32600, "too many subscriptions")
+                )
+            } else {
+                reply_line(self.tree.as_ref(), &text)
+            };
+            replies.extend_from_slice(response.as_bytes());
+        }
+        replies
+    }
 }
 
 fn ok_reply(id: Value, result: Value) -> Value {
@@ -681,5 +1033,264 @@ mod tests {
             payload.push(':');
         }
         hex::encode(Sha256::digest(payload.as_bytes()))
+    }
+
+    #[tokio::test]
+    async fn hosted_session_holds_a_partial_line_until_newline() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = ModuleDb::open(dir.path()).unwrap();
+        let tree = db.tree(TREE_NAME).unwrap();
+        let hosted = HostedElectrum::new(tree, StatusHub::default(), HeaderHub::default());
+        hosted.open(7, None);
+        let first = hosted.data(7, br#"{"id":1,"method":"server.ping""#, None);
+        assert!(first.is_empty());
+        let second = hosted.data(7, b",\"params\":[]}\n", None);
+        let reply: Value = serde_json::from_slice(&second).unwrap();
+        assert_eq!(reply["result"], Value::Null);
+        hosted.close(7);
+    }
+
+    #[tokio::test]
+    async fn hosted_subscribe_sends_the_status_notification() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = ModuleDb::open(dir.path()).unwrap();
+        let tree = db.tree(TREE_NAME).unwrap();
+        let script = vec![0x51];
+        index_block(tree.as_ref(), &block(coinbase(50, &script)), 3).unwrap();
+        let hub = StatusHub::default();
+        let hosted = HostedElectrum::new(Arc::clone(&tree), hub.clone(), HeaderHub::default());
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        hosted.open_sink(9, Some(NotifySink::Record(Arc::clone(&sent))));
+        let hash = hex::encode(script_hash(&script));
+        let subscribe = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"blockchain.scripthash.subscribe\",\"params\":[\"{hash}\"]}}\n"
+        );
+        let reply = hosted.data_sink(
+            9,
+            subscribe.as_bytes(),
+            Some(NotifySink::Record(Arc::clone(&sent))),
+        );
+        let parsed: Value = serde_json::from_slice(&reply).unwrap();
+        assert!(parsed["result"].is_string());
+
+        index_block(tree.as_ref(), &block(coinbase(40, &script)), 4).unwrap();
+        hub.publish(tree.as_ref(), &[script_hash(&script)]);
+        let note = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if let Some(bytes) = sent.lock().expect("hosted record").first().cloned() {
+                    return bytes;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("hosted notification");
+        let note: Value = serde_json::from_slice(&note).unwrap();
+        assert_eq!(note["method"], "blockchain.scripthash.subscribe");
+        assert_eq!(note["params"][0], hash);
+        hosted.close(9);
+    }
+
+    #[tokio::test]
+    async fn hosted_split_line_over_one_mib_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = ModuleDb::open(dir.path()).unwrap();
+        let tree = db.tree(TREE_NAME).unwrap();
+        let hosted = HostedElectrum::new(tree, StatusHub::default(), HeaderHub::default());
+        hosted.open(3, None);
+        let first = vec![b'a'; MAX_ELECTRUM_LINE];
+        assert!(hosted.data(3, &first, None).is_empty());
+        let second = hosted.data(3, b"b", None);
+        let reply: Value = serde_json::from_slice(&second).unwrap();
+        assert_eq!(reply["error"]["message"], "request too large");
+        hosted.close(3);
+    }
+
+    #[test]
+    fn reply_line_rejects_a_batch_over_the_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = ModuleDb::open(dir.path()).unwrap();
+        let tree = db.tree(TREE_NAME).unwrap();
+        let batch: Vec<Value> = (0..=MAX_ELECTRUM_BATCH)
+            .map(|id| json!({"jsonrpc":"2.0","id": id, "method":"server.ping","params":[]}))
+            .collect();
+        let reply: Value = serde_json::from_str(
+            reply_line(tree.as_ref(), &Value::Array(batch).to_string()).trim(),
+        )
+        .unwrap();
+        assert_eq!(reply["error"]["message"], "batch too large");
+    }
+
+    #[tokio::test]
+    async fn duplicate_subscribe_sends_one_notification() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = ModuleDb::open(dir.path()).unwrap();
+        let tree = db.tree(TREE_NAME).unwrap();
+        let script = vec![0x51];
+        index_block(tree.as_ref(), &block(coinbase(50, &script)), 3).unwrap();
+        let hub = StatusHub::default();
+        let hosted = HostedElectrum::new(Arc::clone(&tree), hub.clone(), HeaderHub::default());
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        hosted.open_sink(4, Some(NotifySink::Record(Arc::clone(&sent))));
+        let hash = hex::encode(script_hash(&script));
+        let subscribe = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"blockchain.scripthash.subscribe\",\"params\":[\"{hash}\"]}}\n"
+        );
+        hosted.data_sink(
+            4,
+            subscribe.as_bytes(),
+            Some(NotifySink::Record(Arc::clone(&sent))),
+        );
+        hosted.data_sink(
+            4,
+            subscribe.as_bytes(),
+            Some(NotifySink::Record(Arc::clone(&sent))),
+        );
+        index_block(tree.as_ref(), &block(coinbase(40, &script)), 4).unwrap();
+        hub.publish(tree.as_ref(), &[script_hash(&script)]);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(sent.lock().expect("hosted record").len(), 1);
+        hosted.close(4);
+    }
+
+    fn subscribe_line(id: u64, hash_hex: &str) -> String {
+        format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"blockchain.scripthash.subscribe\",\"params\":[\"{hash_hex}\"]}}\n"
+        )
+    }
+
+    fn hash_hex(n: u64) -> String {
+        format!("{n:064x}")
+    }
+
+    #[tokio::test]
+    async fn hosted_session_rejects_subscriptions_over_the_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = ModuleDb::open(dir.path()).unwrap();
+        let tree = db.tree(TREE_NAME).unwrap();
+        let hosted = HostedElectrum::new(tree, StatusHub::default(), HeaderHub::default());
+        hosted.open(5, None);
+        for n in 0..MAX_ELECTRUM_SUBSCRIPTIONS as u64 {
+            let reply = hosted.data(5, subscribe_line(n, &hash_hex(n)).as_bytes(), None);
+            let parsed: Value = serde_json::from_slice(&reply).unwrap();
+            assert!(parsed.get("error").is_none(), "{parsed}");
+        }
+        let duplicate = hosted.data(5, subscribe_line(1, &hash_hex(0)).as_bytes(), None);
+        let parsed: Value = serde_json::from_slice(&duplicate).unwrap();
+        assert!(parsed.get("error").is_none(), "{parsed}");
+        let over = hosted.data(
+            5,
+            subscribe_line(999, &hash_hex(MAX_ELECTRUM_SUBSCRIPTIONS as u64)).as_bytes(),
+            None,
+        );
+        let parsed: Value = serde_json::from_slice(&over).unwrap();
+        assert_eq!(parsed["error"]["message"], "too many subscriptions");
+        hosted.close(5);
+    }
+
+    #[tokio::test]
+    async fn standalone_session_rejects_subscriptions_over_the_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = ModuleDb::open(dir.path()).unwrap();
+        let tree = db.tree(TREE_NAME).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ =
+                serve_listener(listener, tree, StatusHub::default(), HeaderHub::default()).await;
+        });
+        let socket = TcpStream::connect(addr).await.unwrap();
+        let mut lines = BufReader::new(socket).lines();
+        for n in 0..MAX_ELECTRUM_SUBSCRIPTIONS as u64 {
+            lines
+                .get_mut()
+                .write_all(subscribe_line(n, &hash_hex(n)).as_bytes())
+                .await
+                .unwrap();
+            let reply: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert!(reply.get("error").is_none(), "{reply}");
+        }
+        lines
+            .get_mut()
+            .write_all(subscribe_line(999, &hash_hex(MAX_ELECTRUM_SUBSCRIPTIONS as u64)).as_bytes())
+            .await
+            .unwrap();
+        let reply: Value =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(reply["error"]["message"], "too many subscriptions");
+    }
+
+    #[tokio::test]
+    async fn standalone_line_over_one_mib_closes_the_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = ModuleDb::open(dir.path()).unwrap();
+        let tree = db.tree(TREE_NAME).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ =
+                serve_listener(listener, tree, StatusHub::default(), HeaderHub::default()).await;
+        });
+        let mut socket = TcpStream::connect(addr).await.unwrap();
+        let oversized = vec![b'a'; MAX_ELECTRUM_LINE + 1];
+        socket.write_all(&oversized).await.unwrap();
+        let mut buf = vec![0u8; 16];
+        let closed = tokio::time::timeout(std::time::Duration::from_secs(2), socket.read(&mut buf))
+            .await
+            .expect("oversized standalone line should close")
+            .unwrap();
+        assert_eq!(closed, 0);
+    }
+
+    #[tokio::test]
+    async fn full_notify_queue_drops_the_hosted_waiter() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = ModuleDb::open(dir.path()).unwrap();
+        let tree = db.tree(TREE_NAME).unwrap();
+        let script = vec![0x51];
+        index_block(tree.as_ref(), &block(coinbase(50, &script)), 3).unwrap();
+        let hub = StatusHub::default();
+        let hosted = HostedElectrum::new(Arc::clone(&tree), hub.clone(), HeaderHub::default());
+        let _held = hosted.open_held(11);
+        let hash = hex::encode(script_hash(&script));
+        hosted.data(11, subscribe_line(1, &hash).as_bytes(), None);
+        let script_hash = script_hash(&script);
+        for _ in 0..=ELECTRUM_NOTIFY_QUEUE {
+            hub.publish(tree.as_ref(), &[script_hash]);
+        }
+        let still_watching = {
+            let waiters = lock_mutex(&hub.waiters);
+            waiters
+                .get(&script_hash)
+                .is_some_and(|senders| senders.iter().any(|waiter| waiter.id == 11))
+        };
+        assert!(!still_watching, "full notify queue should drop the waiter");
+        hosted.close(11);
+    }
+
+    #[tokio::test]
+    async fn poisoned_hosted_mutex_still_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = ModuleDb::open(dir.path()).unwrap();
+        let tree = db.tree(TREE_NAME).unwrap();
+        let hosted = HostedElectrum::new(tree, StatusHub::default(), HeaderHub::default());
+        let conns = Arc::clone(&hosted.conns);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = conns.lock().unwrap();
+            panic!("poison hosted conns");
+        }));
+        assert!(hosted.conns.lock().is_err());
+        hosted.open(8, None);
+        let reply = hosted.data(
+            8,
+            br#"{"jsonrpc":"2.0","id":1,"method":"server.ping","params":[]}"#.as_slice(),
+            None,
+        );
+        assert!(reply.is_empty());
+        let reply = hosted.data(8, b"\n", None);
+        let parsed: Value = serde_json::from_slice(&reply).unwrap();
+        assert_eq!(parsed["result"], Value::Null);
+        hosted.close(8);
     }
 }
