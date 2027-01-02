@@ -26,6 +26,10 @@ pub const MAX_ELECTRUM_SUBSCRIPTIONS: usize = 200;
 pub const ELECTRUM_NOTIFY_QUEUE: usize = 32;
 /// How long one Electrum write may stall.
 const ELECTRUM_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long one Electrum read may stall with no complete line.
+const ELECTRUM_READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// Concurrent standalone Electrum connections.
+pub const MAX_ELECTRUM_CONNECTIONS: usize = 128;
 
 fn lock_mutex<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|error| error.into_inner())
@@ -105,7 +109,7 @@ impl<'a, R: AsyncBufRead + Unpin> CappedLines<'a, R> {
     }
 }
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 use tracing::info;
 
 use crate::index::{self, txid_rpc_hex};
@@ -190,16 +194,35 @@ pub async fn serve_listener(
     hub: StatusHub,
     headers: HeaderHub,
 ) -> Result<()> {
+    let slots = Arc::new(Semaphore::new(MAX_ELECTRUM_CONNECTIONS));
     loop {
         let (socket, _) = listener.accept().await?;
+        let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else {
+            tracing::debug!("electrum connection rejected (concurrent cap)");
+            drop(socket);
+            continue;
+        };
         let tree = Arc::clone(&tree);
         let hub = hub.clone();
         let headers = headers.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             if let Err(error) = handle_connection(socket, tree, hub, headers).await {
                 tracing::debug!("electrum connection: {error}");
             }
         });
+    }
+}
+
+struct HubDropGuard {
+    hub: StatusHub,
+    headers: HeaderHub,
+}
+
+impl Drop for HubDropGuard {
+    fn drop(&mut self) {
+        self.hub.drop_closed();
+        self.headers.drop_closed();
     }
 }
 
@@ -209,6 +232,10 @@ pub async fn handle_connection(
     hub: StatusHub,
     headers: HeaderHub,
 ) -> Result<()> {
+    let _guard = HubDropGuard {
+        hub: hub.clone(),
+        headers: headers.clone(),
+    };
     let (read, mut write) = socket.into_split();
     let mut reader = BufReader::new(read);
     let mut lines = CappedLines::new(&mut reader);
@@ -217,9 +244,9 @@ pub async fn handle_connection(
     let mut session = SessionSubs::default();
     loop {
         tokio::select! {
-            incoming = lines.next_line() => {
+            incoming = tokio::time::timeout(ELECTRUM_READ_TIMEOUT, lines.next_line()) => {
                 match incoming {
-                    Ok(Some(line)) if !line.is_empty() => {
+                    Ok(Ok(Some(line))) if !line.is_empty() => {
                         let response = subscribe_and_reply(
                             tree.as_ref(),
                             &line,
@@ -231,9 +258,10 @@ pub async fn handle_connection(
                         );
                         write_line(&mut write, response.as_bytes()).await?;
                     }
-                    Ok(Some(_)) => {}
-                    Ok(None) => break,
-                    Err(error) => return Err(error.into()),
+                    Ok(Ok(Some(_))) => {}
+                    Ok(Ok(None)) => break,
+                    Ok(Err(error)) => return Err(error.into()),
+                    Err(_) => break,
                 }
             }
             note = notes.recv() => {
@@ -262,6 +290,11 @@ fn subscribe_and_reply(
     headers: &HeaderHub,
     session: &mut SessionSubs,
 ) -> String {
+    if let Ok(Value::Array(batch)) = serde_json::from_str::<Value>(line.trim())
+        && batch.len() > MAX_ELECTRUM_BATCH
+    {
+        return format!("{}\n", error_reply(Value::Null, -32600, "batch too large"));
+    }
     let hashes = subscribe_hashes(line);
     let new_hashes = hashes
         .iter()
@@ -652,6 +685,14 @@ impl HostedElectrum {
         }
         let mut replies = Vec::new();
         for text in lines {
+            if let Ok(Value::Array(batch)) = serde_json::from_str::<Value>(text.trim())
+                && batch.len() > MAX_ELECTRUM_BATCH
+            {
+                replies.extend_from_slice(
+                    format!("{}\n", error_reply(Value::Null, -32600, "batch too large")).as_bytes(),
+                );
+                continue;
+            }
             let hashes = subscribe_hashes(&text);
             let wants_headers = subscribes_headers(&text);
             let (over_cap, new_hashes, watch_headers) = {
@@ -1292,5 +1333,99 @@ mod tests {
         let parsed: Value = serde_json::from_slice(&reply).unwrap();
         assert_eq!(parsed["result"], Value::Null);
         hosted.close(8);
+    }
+
+    #[tokio::test]
+    async fn standalone_disconnect_prunes_hub_waiters() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = ModuleDb::open(dir.path()).unwrap();
+        let tree = db.tree(TREE_NAME).unwrap();
+        let hub = StatusHub::default();
+        let headers = HeaderHub::default();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hub_serve = hub.clone();
+        let headers_serve = headers.clone();
+        tokio::spawn(async move {
+            let _ = serve_listener(listener, tree, hub_serve, headers_serve).await;
+        });
+        let mut socket = TcpStream::connect(addr).await.unwrap();
+        let hash = hash_hex(1);
+        socket
+            .write_all(subscribe_line(1, &hash).as_bytes())
+            .await
+            .unwrap();
+        let mut buf = vec![0u8; 4096];
+        let _ = socket.read(&mut buf).await.unwrap();
+        drop(socket);
+        let mut remaining = 1usize;
+        for _ in 0..40 {
+            remaining = {
+                let waiters = lock_mutex(&hub.waiters);
+                waiters.values().map(Vec::len).sum::<usize>()
+            };
+            if remaining == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_eq!(remaining, 0, "disconnect must drop scripthash waiters");
+    }
+
+    #[tokio::test]
+    async fn oversized_subscribe_batch_does_not_watch() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = ModuleDb::open(dir.path()).unwrap();
+        let tree = db.tree(TREE_NAME).unwrap();
+        let hub = StatusHub::default();
+        let hosted = HostedElectrum::new(tree, hub.clone(), HeaderHub::default());
+        hosted.open(6, None);
+        let batch: Vec<Value> = (0..=MAX_ELECTRUM_BATCH)
+            .map(|id| {
+                json!({
+                    "jsonrpc":"2.0",
+                    "id": id,
+                    "method":"blockchain.scripthash.subscribe",
+                    "params":[hash_hex(id as u64)]
+                })
+            })
+            .collect();
+        let mut line = Value::Array(batch).to_string();
+        line.push('\n');
+        let reply = hosted.data(6, line.as_bytes(), None);
+        let parsed: Value = serde_json::from_slice(&reply).unwrap();
+        assert_eq!(parsed["error"]["message"], "batch too large");
+        let remaining = {
+            let waiters = lock_mutex(&hub.waiters);
+            waiters.values().map(Vec::len).sum::<usize>()
+        };
+        assert_eq!(remaining, 0, "oversized batch must not register watches");
+        hosted.close(6);
+    }
+
+    #[tokio::test]
+    async fn standalone_connection_cap_drops_the_next_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = ModuleDb::open(dir.path()).unwrap();
+        let tree = db.tree(TREE_NAME).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ =
+                serve_listener(listener, tree, StatusHub::default(), HeaderHub::default()).await;
+        });
+        let mut held = Vec::new();
+        for _ in 0..MAX_ELECTRUM_CONNECTIONS {
+            held.push(TcpStream::connect(addr).await.unwrap());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let mut extra = TcpStream::connect(addr).await.unwrap();
+        let mut buf = [0u8; 8];
+        let read = tokio::time::timeout(std::time::Duration::from_secs(2), extra.read(&mut buf))
+            .await
+            .expect("capped connection closes")
+            .expect("read");
+        assert_eq!(read, 0, "the 129th Electrum connection must be dropped");
+        drop(held);
     }
 }

@@ -13,18 +13,31 @@ use blvm_protocol::address::Network;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
 
 use crate::index::{self, header_at, header_tip, header_wire};
 use sha2::{Digest, Sha256};
+
+/// Concurrent Esplora connections.
+const MAX_ESPLORA_CONNECTIONS: usize = 128;
+const ESPLORA_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const MAX_ESPLORA_HEADER_BYTES: usize = 8192;
 
 /// Bind `addr` and answer one HTTP request per connection.
 pub async fn serve(addr: std::net::SocketAddr, tree: Arc<dyn Tree>) -> Result<()> {
     let listener = TcpListener::bind(addr).await?;
     tracing::info!("esplora listening on {addr}");
+    let slots = Arc::new(Semaphore::new(MAX_ESPLORA_CONNECTIONS));
     loop {
         let (socket, _) = listener.accept().await?;
+        let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else {
+            tracing::debug!("esplora connection rejected (concurrent cap)");
+            drop(socket);
+            continue;
+        };
         let tree = Arc::clone(&tree);
         tokio::spawn(async move {
+            let _permit = permit;
             if let Err(error) = handle_connection(socket, tree).await {
                 tracing::debug!("esplora connection: {error}");
             }
@@ -33,17 +46,36 @@ pub async fn serve(addr: std::net::SocketAddr, tree: Arc<dyn Tree>) -> Result<()
 }
 
 async fn handle_connection(mut socket: TcpStream, tree: Arc<dyn Tree>) -> Result<()> {
-    let mut buf = vec![0u8; 4096];
-    let n = socket.read(&mut buf).await?;
-    let request = std::str::from_utf8(&buf[..n]).unwrap_or("");
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 1024];
+    loop {
+        let n = tokio::time::timeout(ESPLORA_IO_TIMEOUT, socket.read(&mut tmp))
+            .await
+            .map_err(|_| anyhow::anyhow!("esplora read timed out"))??;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if buf.windows(4).any(|window| window == b"\r\n\r\n") {
+            break;
+        }
+        if buf.len() > MAX_ESPLORA_HEADER_BYTES {
+            anyhow::bail!("esplora request headers too large");
+        }
+    }
+    let request = std::str::from_utf8(&buf).unwrap_or("");
     let (status, content_type, body) = response(tree.as_ref(), request);
     let head = format!(
         "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         reason(status),
         body.len()
     );
-    socket.write_all(head.as_bytes()).await?;
-    socket.write_all(body.as_bytes()).await?;
+    tokio::time::timeout(ESPLORA_IO_TIMEOUT, socket.write_all(head.as_bytes()))
+        .await
+        .map_err(|_| anyhow::anyhow!("esplora write timed out"))??;
+    tokio::time::timeout(ESPLORA_IO_TIMEOUT, socket.write_all(body.as_bytes()))
+        .await
+        .map_err(|_| anyhow::anyhow!("esplora write timed out"))??;
     Ok(())
 }
 
@@ -289,6 +321,77 @@ mod tests {
         assert_eq!(status, 400);
         let (status, _, _) = response(tree.as_ref(), "GET /tx/abcd HTTP/1.1");
         assert_eq!(status, 404);
+    }
+
+    #[tokio::test]
+    async fn oversized_headers_close_the_connection() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = ModuleDb::open(dir.path()).expect("module db");
+        let tree = db.tree(TREE_NAME).expect("tree");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        drop(listener);
+        let tree = std::sync::Arc::clone(&tree);
+        tokio::spawn(async move {
+            let _ = serve(addr, tree).await;
+        });
+        let mut stream = None;
+        for _ in 0..50 {
+            match tokio::net::TcpStream::connect(addr).await {
+                Ok(s) => {
+                    stream = Some(s);
+                    break;
+                }
+                Err(_) => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+            }
+        }
+        let mut stream = stream.expect("esplora accept");
+        let oversized = vec![b'A'; MAX_ESPLORA_HEADER_BYTES + 1];
+        stream.write_all(&oversized).await.expect("write");
+        let mut buf = [0u8; 16];
+        let read = tokio::time::timeout(std::time::Duration::from_secs(2), stream.read(&mut buf))
+            .await
+            .expect("server closes")
+            .expect("read");
+        assert_eq!(read, 0, "oversized headers must close without a response");
+    }
+
+    #[tokio::test]
+    async fn idle_connection_closes_after_the_read_timeout() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = ModuleDb::open(dir.path()).expect("module db");
+        let tree = db.tree(TREE_NAME).expect("tree");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        drop(listener);
+        let tree = std::sync::Arc::clone(&tree);
+        tokio::spawn(async move {
+            let _ = serve(addr, tree).await;
+        });
+        let mut stream = None;
+        for _ in 0..50 {
+            match tokio::net::TcpStream::connect(addr).await {
+                Ok(s) => {
+                    stream = Some(s);
+                    break;
+                }
+                Err(_) => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+            }
+        }
+        let mut stream = stream.expect("esplora accept");
+        let mut buf = [0u8; 16];
+        let read = tokio::time::timeout(
+            ESPLORA_IO_TIMEOUT + std::time::Duration::from_secs(2),
+            stream.read(&mut buf),
+        )
+        .await
+        .expect("idle Esplora connection must close")
+        .expect("read");
+        assert_eq!(read, 0, "idle Esplora connection must close");
     }
 
     #[test]
